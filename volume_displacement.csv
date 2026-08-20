@@ -1,0 +1,4 @@
+Lung,FRC_points,TLC_points,FRC_fit_RMS,TLC_fit_RMS,signed_volume,abs_volume,height_axis
+Left,12754,13016,16.4283,14.9427,18586.7065,18586.7065,Z
+Right,9965,9866,15.024,10.46,13975.7176,13975.7176,Z
+Total,,,,,32562.4241,32562.4241,Z
