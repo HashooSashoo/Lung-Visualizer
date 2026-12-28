@@ -5,6 +5,7 @@ import csv
 import glob
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -31,11 +32,73 @@ from PySide6.QtWidgets import (
 )
 
 from lung_surfaces import (
+    body_axis_center,
     build_enclosed_solid,
+    build_radial_solid,
     plan_axes_for,
     plot_enclosed_solids,
     split_axes,
 )
+
+# ----------------------------------------------------------------------
+# 0. Segmentation Targets
+# ----------------------------------------------------------------------
+@dataclass(frozen=True)
+class SegmentationTarget:
+    """What the user chose to isolate, and the wording/geometry that goes with it."""
+
+    name: str
+    blurb: str                 # target selection card
+    menu_blurb: str
+    fit_blurb: str
+    keep_hint: str             # step 1 instructions
+    side_noun: str             # "Left <side_noun>"
+    axis_label: str
+    sign_note: str             # {axis} is filled in with the axis name
+    results_filename: str
+    radial: bool               # True: radius fit about the body axis; False: height map
+    can_delete_inside: bool    # offer "delete inside curves" while filtering
+
+
+DIAPHRAGM = SegmentationTarget(
+    name="Diaphragm",
+    blurb="Isolate the hemidiaphragms (the domed surface under each lung).",
+    menu_blurb="Clean both CT scans, then fit quadric lung surfaces and compute FRC-to-TLC volume displacement.",
+    fit_blurb=(
+        "Fit four quadric lung surfaces (left/right at FRC and TLC), enclose each lung's pair, "
+        "and compute volume displacement via the divergence theorem."
+    ),
+    keep_hint="Draw curves around hemidiaphragms. External voxels will be deleted.",
+    side_noun="lung",
+    axis_label="Height axis (dome direction):",
+    sign_note="Positive = TLC surface lies above the FRC surface along the {axis} axis; negative = below.",
+    results_filename="volume_displacement.csv",
+    radial=False,
+    can_delete_inside=False,
+)
+
+RIBCAGE = SegmentationTarget(
+    name="Ribcage",
+    blurb="Isolate the ribcage (the chest wall that wraps around the lungs).",
+    menu_blurb="Clean both CT scans, then fit radial ribcage surfaces and compute FRC-to-TLC volume displacement.",
+    fit_blurb=(
+        "Fit four quadric ribcage surfaces (left/right at FRC and TLC) as radius from the body axis, "
+        "enclose each side's pair, and compute volume displacement via the divergence theorem."
+    ),
+    keep_hint=(
+        "Draw curves around the ribcage to keep it, or switch to 'Delete inside curves' "
+        "to remove points from the middle of the chest."
+    ),
+    side_noun="ribcage",
+    axis_label="Body axis (head-foot direction):",
+    sign_note="Positive = the TLC chest wall lies outside the FRC wall (expansion away from the {axis} axis); negative = inside.",
+    results_filename="ribcage_volume_displacement.csv",
+    radial=True,
+    can_delete_inside=True,
+)
+
+TARGETS = (DIAPHRAGM, RIBCAGE)
+
 
 # ----------------------------------------------------------------------
 # 1. Aero Theme Setup
@@ -217,10 +280,10 @@ def export_volume_to_csv(volume: np.ndarray, metadata: dict, output_filepath: st
 # ----------------------------------------------------------------------
 # 3. Interactive 3D Visualizer Window
 # ----------------------------------------------------------------------
-class Diaphragm3DWindow(QWidget):
+class Segmentation3DWindow(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Real-Time 3D Diaphragm & Extrusion Viewer")
+        self.setWindowTitle("Real-Time 3D Segmentation & Extrusion Viewer")
         self.resize(650, 650)
 
         self.volume: np.ndarray | None = None
@@ -435,18 +498,24 @@ def create_2d_mask(shape_2d: tuple[int, int], polygons: list[list[tuple[int, int
     return mask.astype(bool)
 
 
-def apply_orthogonal_mask(volume: np.ndarray, view_type: str, polygons: list[list[tuple[int, int]]]) -> np.ndarray:
+def apply_orthogonal_mask(
+    volume: np.ndarray,
+    view_type: str,
+    polygons: list[list[tuple[int, int]]],
+    delete_inside: bool = False,
+) -> np.ndarray:
+    """Zero every voxel outside the polygons (or inside them, if delete_inside)."""
     z_dim, y_dim, x_dim = volume.shape
 
     if view_type == "axial":
-        mask_2d = create_2d_mask((y_dim, x_dim), polygons)
+        mask_2d = create_2d_mask((y_dim, x_dim), polygons) ^ delete_inside
         volume[:, ~mask_2d] = 0
     elif view_type == "coronal":
-        mask_2d = create_2d_mask((z_dim, x_dim), polygons)
+        mask_2d = create_2d_mask((z_dim, x_dim), polygons) ^ delete_inside
         for y in range(y_dim):
             volume[:, y, :][~mask_2d] = 0
     elif view_type == "sagittal":
-        mask_2d = create_2d_mask((z_dim, y_dim), polygons)
+        mask_2d = create_2d_mask((z_dim, y_dim), polygons) ^ delete_inside
         for x in range(x_dim):
             volume[:, :, x][~mask_2d] = 0
 
@@ -703,15 +772,16 @@ class VoxelBrushCanvas(QWidget):
 # ----------------------------------------------------------------------
 # 6. Main Wizard Application
 # ----------------------------------------------------------------------
-class HemidiaphragmSegmentationWizard(QMainWindow):
+class SegmentationWizard(QMainWindow):
     STEPS = ["axial", "coronal", "sagittal", "custom_edit"]
 
     # Emits the cleaned dataset as (N, 3) physical points when the user finishes.
     segmentation_complete = Signal(object)
 
-    def __init__(self, volume: np.ndarray, filename: str, metadata: dict):
+    def __init__(self, volume: np.ndarray, filename: str, metadata: dict, target: SegmentationTarget = DIAPHRAGM):
         super().__init__()
-        self.setWindowTitle(f"BORIEK - Filtering [{filename}]")
+        self.target = target
+        self.setWindowTitle(f"BORIEK - {target.name} Filtering [{filename}]")
         self.resize(1000, 750)
 
         self.volume = volume
@@ -719,7 +789,7 @@ class HemidiaphragmSegmentationWizard(QMainWindow):
         self.metadata = metadata
         self.current_step_idx = 0
 
-        self.three_d_window = Diaphragm3DWindow()
+        self.three_d_window = Segmentation3DWindow()
         self.three_d_window.set_volume(self.volume)
         self.three_d_window.show()
 
@@ -779,6 +849,14 @@ class HemidiaphragmSegmentationWizard(QMainWindow):
         nav_layout.addWidget(self.chk_mip)
         nav_layout.addWidget(self.step_slice_label)
         nav_layout.addWidget(self.step_slice_slider)
+
+        # Keeping the inside is the default; a ribcage also needs hollowing out.
+        self.radio_keep_inside = QRadioButton("Keep inside curves")
+        self.radio_delete_inside = QRadioButton("Delete inside curves")
+        self.radio_keep_inside.setChecked(True)
+        for radio in (self.radio_keep_inside, self.radio_delete_inside):
+            nav_layout.addWidget(radio)
+            radio.setVisible(self.target.can_delete_inside)
         nav_layout.addStretch()
 
         step123_layout.addWidget(self.nav_panel, stretch=1)
@@ -942,7 +1020,7 @@ class HemidiaphragmSegmentationWizard(QMainWindow):
             z_dim, y_dim, x_dim = self.volume.shape
             if step == "axial":
                 self.title_label.setText("Step 1: Axial Projection Filtering")
-                self.status_label.setText("Draw curves around hemidiaphragms. External voxels will be deleted.")
+                self.status_label.setText(self.target.keep_hint)
                 max_slice = z_dim - 1
             elif step == "coronal":
                 self.title_label.setText("Step 2: Coronal Projection Filtering")
@@ -958,6 +1036,7 @@ class HemidiaphragmSegmentationWizard(QMainWindow):
             self.step_slice_slider.setValue(max_slice // 2)
             self.step_slice_slider.blockSignals(False)
 
+            self.radio_keep_inside.setChecked(True)
             self.canvas.clear_curves()
             self.refresh_canvas_image()
 
@@ -987,7 +1066,9 @@ class HemidiaphragmSegmentationWizard(QMainWindow):
 
         if step in ["axial", "coronal", "sagittal"]:
             scaled_polys = self.canvas.get_scaled_polygons()
-            self.volume = apply_orthogonal_mask(self.volume, step, scaled_polys)
+            self.volume = apply_orthogonal_mask(
+                self.volume, step, scaled_polys, delete_inside=self.radio_delete_inside.isChecked()
+            )
             self.three_d_window.set_active_extrusion([], "")
             self.three_d_window.update()
 
@@ -1032,14 +1113,15 @@ AXIS_NAMES = ("X", "Y", "Z")
 
 
 class AnalysisWizard(QMainWindow):
-    """Assign left/right lung points per scan, fit four quadric surfaces, and
+    """Assign left/right points per scan, fit four quadric surfaces, and
     compute FRC-to-TLC volume displacement via the divergence theorem."""
 
     SCAN_STEPS = ("FRC", "TLC")
 
-    def __init__(self, scan_points: dict[str, np.ndarray]):
+    def __init__(self, scan_points: dict[str, np.ndarray], target: SegmentationTarget = DIAPHRAGM):
         super().__init__()
-        self.setWindowTitle("BORIEK - Surface Fitting & Volume Displacement")
+        self.target = target
+        self.setWindowTitle(f"BORIEK - {target.name} Surface Fitting & Volume Displacement")
         self.resize(1000, 750)
 
         self.scan_points = scan_points
@@ -1079,9 +1161,9 @@ class AnalysisWizard(QMainWindow):
         self.canvas.drawing_updated.connect(self.on_lasso_updated)
         lasso_layout.addWidget(self.canvas, stretch=3)
 
-        panel = QGroupBox("Lung Assignment")
+        panel = QGroupBox("Left / Right Assignment")
         panel_layout = QVBoxLayout(panel)
-        panel_layout.addWidget(QLabel("Height axis (dome direction):"))
+        panel_layout.addWidget(QLabel(self.target.axis_label))
         self.axis_combo = QComboBox()
         self.axis_combo.addItems(list(AXIS_NAMES))
         self.axis_combo.setCurrentText("Z")
@@ -1166,13 +1248,16 @@ class AnalysisWizard(QMainWindow):
 
     def on_lasso_updated(self):
         mask = self._left_mask()
+        noun = self.target.side_noun
         if mask is None:
-            self.counts_label.setText("Draw a loop around the LEFT lung's points. Everything outside the loop becomes the RIGHT lung.")
+            self.counts_label.setText(
+                f"Draw a loop around the LEFT {noun}'s points. Everything outside the loop becomes the RIGHT {noun}."
+            )
             self.btn_next.setEnabled(False)
             return
         n_left = int(mask.sum())
         n_right = int(len(mask) - n_left)
-        self.counts_label.setText(f"LEFT lung (circled): {n_left:,} points\nRIGHT lung (rest): {n_right:,} points")
+        self.counts_label.setText(f"LEFT {noun} (circled): {n_left:,} points\nRIGHT {noun} (rest): {n_right:,} points")
         self.btn_next.setEnabled(n_left >= 6 and n_right >= 6)
 
     def on_axis_changed(self, name: str):
@@ -1183,7 +1268,7 @@ class AnalysisWizard(QMainWindow):
     def apply_lasso(self) -> bool:
         mask = self._left_mask()
         if mask is None:
-            QMessageBox.warning(self, "No Selection", "Draw a closed loop around the LEFT lung's points first.")
+            QMessageBox.warning(self, "No Selection", f"Draw a closed loop around the LEFT {self.target.side_noun}'s points first.")
             return False
         n_left = int(mask.sum())
         n_right = int(len(mask) - n_left)
@@ -1191,7 +1276,7 @@ class AnalysisWizard(QMainWindow):
             QMessageBox.warning(
                 self,
                 "Not Enough Points",
-                f"Each lung needs at least 6 points to fit a quadric surface (LEFT: {n_left}, RIGHT: {n_right}).",
+                f"Each side needs at least 6 points to fit a quadric surface (LEFT: {n_left}, RIGHT: {n_right}).",
             )
             return False
         pts = self._topdown["points"]
@@ -1206,10 +1291,10 @@ class AnalysisWizard(QMainWindow):
             plan = plan_axes_for(self.height_axis)
 
             self.stack.setCurrentWidget(self.lasso_container)
-            self.title_label.setText(f"Step {scan_num}: Assign Lungs - Scan {scan_num} ({key})")
+            self.title_label.setText(f"Step {scan_num}: Assign Left / Right - Scan {scan_num} ({key})")
             self.status_label.setText(
                 f"Top-down view (horizontal = {AXIS_NAMES[plan[0]]}, vertical = {AXIS_NAMES[plan[1]]}). "
-                "Circle the LEFT lung's points; everything else becomes the RIGHT lung."
+                f"Circle the LEFT {self.target.side_noun}'s points; everything else becomes the RIGHT {self.target.side_noun}."
             )
             # The height axis must match across scans, so it locks after step 1.
             self.axis_combo.setEnabled(self.current_step_idx == 0)
@@ -1221,7 +1306,7 @@ class AnalysisWizard(QMainWindow):
             self.stack.setCurrentWidget(self.results_container)
             self.title_label.setText("Step 3: Quadric Surfaces & Volume Displacement")
             self.status_label.setText(
-                "Four quadric surfaces fitted (left/right lung at FRC and TLC); each lung's pair is "
+                f"Four quadric surfaces fitted (left/right {self.target.side_noun} at FRC and TLC); each side's pair is "
                 "enclosed by connecting boundary analogues, and volume comes from the divergence theorem."
             )
             self.btn_clear.setVisible(False)
@@ -1239,16 +1324,18 @@ class AnalysisWizard(QMainWindow):
             self.close()
 
     # ── analysis & results ────────────────────────────────────────────
+    def build_solids(self) -> dict[str, dict]:
+        frc, tlc = self.assignments["FRC"], self.assignments["TLC"]
+        sides = ("Left", "Right")
+        if self.target.radial:
+            # One center for both sides and both scans, so radii are comparable.
+            center = body_axis_center(self.scan_points["FRC"], self.height_axis)
+            return {s: build_radial_solid(frc[s], tlc[s], center, body_axis=self.height_axis) for s in sides}
+        return {s: build_enclosed_solid(frc[s], tlc[s], height_axis=self.height_axis) for s in sides}
+
     def run_analysis(self):
         try:
-            solids = {
-                side: build_enclosed_solid(
-                    self.assignments["FRC"][side],
-                    self.assignments["TLC"][side],
-                    height_axis=self.height_axis,
-                )
-                for side in ("Left", "Right")
-            }
+            solids = self.build_solids()
         except Exception as e:
             QMessageBox.critical(self, "Analysis Failed", str(e))
             self.current_step_idx = 0
@@ -1262,32 +1349,34 @@ class AnalysisWizard(QMainWindow):
         rows = ""
         for side, s in solids.items():
             rows += (
-                f"<tr><td>{side} lung</td><td align='right'>{s['n_points0']:,}</td>"
+                f"<tr><td>{side} {self.target.side_noun}</td><td align='right'>{s['n_points0']:,}</td>"
                 f"<td align='right'>{s['n_points1']:,}</td>"
                 f"<td align='right'>{s['rms0']:.3f}</td><td align='right'>{s['rms1']:.3f}</td>"
                 f"<td align='right'><b>{s['volume']:,.2f}</b></td></tr>"
             )
         self.results_label.setText(
-            "<h3>Volume displacement (divergence theorem)</h3>"
+            f"<h3>{self.target.name} volume displacement (divergence theorem)</h3>"
             "<table cellpadding='6'>"
-            "<tr><th>Lung</th><th>FRC pts</th><th>TLC pts</th>"
+            "<tr><th>Side</th><th>FRC pts</th><th>TLC pts</th>"
             "<th>FRC fit RMS</th><th>TLC fit RMS</th><th>Signed volume</th></tr>"
             f"{rows}"
             f"<tr><td colspan='5'><b>Total</b></td><td align='right'><b>{total:,.2f}</b></td></tr>"
             "</table>"
-            "<p>Units: CSV coordinate units cubed. Positive = TLC surface lies above the FRC "
-            f"surface along the {axis_name} axis; negative = below.</p>"
+            f"<p>Units: CSV coordinate units cubed. {self.target.sign_note.format(axis=axis_name)}</p>"
         )
 
     def show_surfaces(self):
         if self.solids:
-            plot_enclosed_solids({f"{side} lung": solid for side, solid in self.solids.items()})
+            plot_enclosed_solids(
+                {f"{side} {self.target.side_noun}": solid for side, solid in self.solids.items()},
+                title=f"Enclosed {self.target.name} Surfaces (FRC to TLC)",
+            )
 
     def export_results(self):
         if not self.solids:
             return
         out_path, _ = QFileDialog.getSaveFileName(
-            self, "Export Volume Displacement Results", "volume_displacement.csv", "CSV Files (*.csv)"
+            self, "Export Volume Displacement Results", self.target.results_filename, "CSV Files (*.csv)"
         )
         if not out_path:
             return
@@ -1296,8 +1385,10 @@ class AnalysisWizard(QMainWindow):
         with open(out_path, "w", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(
-                ["Lung", "FRC_points", "TLC_points", "FRC_fit_RMS", "TLC_fit_RMS",
-                 "signed_volume", "abs_volume", "height_axis"]
+                ["Side" if self.target.radial else "Lung",
+                 "FRC_points", "TLC_points", "FRC_fit_RMS", "TLC_fit_RMS",
+                 "signed_volume", "abs_volume",
+                 "body_axis" if self.target.radial else "height_axis"]
             )
             total = 0.0
             for side, s in self.solids.items():
@@ -1321,9 +1412,12 @@ class MainMenuWindow(QMainWindow):
         "TLC": ("2. Scan 2 - TLC", "Second CT scan (total lung capacity)."),
     }
 
-    def __init__(self):
+    change_target_requested = Signal()
+
+    def __init__(self, target: SegmentationTarget = DIAPHRAGM):
         super().__init__()
-        self.setWindowTitle("BORIEK - Lung Volume Displacement")
+        self.target = target
+        self.setWindowTitle(f"BORIEK - {target.name} Volume Displacement")
         self.resize(1050, 430)
 
         self.scan_points: dict[str, np.ndarray | None] = {"FRC": None, "TLC": None}
@@ -1337,12 +1431,21 @@ class MainMenuWindow(QMainWindow):
         self.setCentralWidget(central)
         outer = QVBoxLayout(central)
 
-        header = QLabel("Lung Volume Displacement Pipeline")
+        header = QLabel(f"{self.target.name} Volume Displacement Pipeline")
         header.setObjectName("Header")
-        sub = QLabel("Clean both CT scans, then fit quadric lung surfaces and compute FRC-to-TLC volume displacement.")
+        sub = QLabel(self.target.menu_blurb)
         sub.setObjectName("SubHeader")
-        outer.addWidget(header)
-        outer.addWidget(sub)
+        btn_change = QPushButton("Change Target...")
+        btn_change.clicked.connect(self.change_target_requested)
+
+        header_text = QVBoxLayout()
+        header_text.addWidget(header)
+        header_text.addWidget(sub)
+        header_bar = QHBoxLayout()
+        header_bar.addLayout(header_text)
+        header_bar.addStretch()
+        header_bar.addWidget(btn_change)
+        outer.addLayout(header_bar)
 
         cards = QHBoxLayout()
         for key in self.SCAN_INFO:
@@ -1385,10 +1488,7 @@ class MainMenuWindow(QMainWindow):
 
         title_label = QLabel("3. Surfaces && Volume")
         title_label.setObjectName("Header")
-        blurb_label = QLabel(
-            "Fit four quadric lung surfaces (left/right at FRC and TLC), enclose each lung's pair, "
-            "and compute volume displacement via the divergence theorem."
-        )
+        blurb_label = QLabel(self.target.fit_blurb)
         blurb_label.setObjectName("SubHeader")
         blurb_label.setWordWrap(True)
         self.analysis_status = QLabel("Waiting for both scans.")
@@ -1407,7 +1507,7 @@ class MainMenuWindow(QMainWindow):
         return card
 
     def clean_scan(self, key: str):
-        path, _ = QFileDialog.getOpenFileName(self, f"Select raw CT CSV for {key}", "", "CSV Files (*.csv)")
+        path, _ = QFileDialog.getOpenFileName(self, f"Select raw {self.target.name.lower()} CSV for {key}", "", "CSV Files (*.csv)")
         if not path:
             return
         try:
@@ -1416,13 +1516,13 @@ class MainMenuWindow(QMainWindow):
             QMessageBox.critical(self, "Load Failed", str(e))
             return
 
-        wizard = HemidiaphragmSegmentationWizard(volume, Path(path).name, metadata)
+        wizard = SegmentationWizard(volume, Path(path).name, metadata, self.target)
         wizard.segmentation_complete.connect(lambda pts, k=key, p=path: self.set_scan(k, pts, p))
         self._windows.append(wizard)
         wizard.show()
 
     def load_clean_scan(self, key: str):
-        path, _ = QFileDialog.getOpenFileName(self, f"Select cleaned CSV for {key}", "", "CSV Files (*.csv)")
+        path, _ = QFileDialog.getOpenFileName(self, f"Select cleaned {self.target.name.lower()} CSV for {key}", "", "CSV Files (*.csv)")
         if not path:
             return
         try:
@@ -1445,18 +1545,80 @@ class MainMenuWindow(QMainWindow):
         self.analysis_status.setText("Ready - both scans loaded." if ready else "Waiting for both scans.")
 
     def start_analysis(self):
-        wizard = AnalysisWizard(dict(self.scan_points))
+        wizard = AnalysisWizard(dict(self.scan_points), self.target)
         self._windows.append(wizard)
         wizard.show()
 
 
 # ----------------------------------------------------------------------
-# 9. Execution Entry Point
+# 9. Target Selection (first screen)
+# ----------------------------------------------------------------------
+class TargetSelectionWindow(QMainWindow):
+    """Choose what to isolate, then open that target's pipeline."""
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("BORIEK - Choose What to Segment")
+        self.resize(700, 300)
+        # Menus are kept so switching targets does not lose loaded scans.
+        self._menus: dict[str, MainMenuWindow] = {}
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        outer = QVBoxLayout(central)
+
+        header = QLabel("What would you like to segment?")
+        header.setObjectName("Header")
+        outer.addWidget(header)
+
+        cards = QHBoxLayout()
+        self.target_buttons: dict[str, QPushButton] = {}
+        for target in TARGETS:
+            cards.addWidget(self._target_card(target))
+        outer.addLayout(cards, stretch=1)
+
+    def _target_card(self, target: SegmentationTarget) -> QFrame:
+        card = QFrame()
+        card.setObjectName("StepCard")
+        layout = QVBoxLayout(card)
+
+        title = QLabel(target.name)
+        title.setObjectName("Header")
+        blurb = QLabel(target.blurb)
+        blurb.setObjectName("SubHeader")
+        blurb.setWordWrap(True)
+        button = QPushButton(f"Segment {target.name}")
+        button.setObjectName("Primary")
+        button.clicked.connect(lambda _=False, t=target: self.open_pipeline(t))
+        self.target_buttons[target.name] = button
+
+        layout.addWidget(title)
+        layout.addWidget(blurb)
+        layout.addStretch()
+        layout.addWidget(button)
+        return card
+
+    def open_pipeline(self, target: SegmentationTarget):
+        menu = self._menus.get(target.name)
+        if menu is None:
+            menu = MainMenuWindow(target)
+            menu.change_target_requested.connect(lambda m=menu: self.return_from(m))
+            self._menus[target.name] = menu
+        menu.show()
+        self.hide()
+
+    def return_from(self, menu: MainMenuWindow):
+        self.show()
+        menu.hide()
+
+
+# ----------------------------------------------------------------------
+# 10. Execution Entry Point
 # ----------------------------------------------------------------------
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     apply_aero_theme(app)
 
-    menu = MainMenuWindow()
-    menu.show()
+    selection = TargetSelectionWindow()
+    selection.show()
     sys.exit(app.exec())

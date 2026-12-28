@@ -12,8 +12,8 @@ volume comes from the divergence theorem.
 
 Mesh orientation and signed-volume conventions are adapted from
 Dog_Dynamics/services/fiber_geometry.py so both projects' volumes agree in
-methodology: positive volume means the target (TLC) surface lies along the
-reference (FRC) loop's normal direction.
+methodology: positive volume means the target (TLC) surface lies, on net, above
+the reference (FRC) surface along the height axis.
 """
 from __future__ import annotations
 
@@ -191,15 +191,15 @@ def signed_volume_from_triangles(triangles: np.ndarray) -> float:
     return float(np.einsum("ij,ij->i", v0, np.cross(v1, v2)).sum() / 6.0)
 
 
-def signed_volume_between_loops(
-    loop0: np.ndarray, loop1: np.ndarray, triangles: np.ndarray, height_axis: int
-) -> float:
-    """Positive when the target loop sits above the reference loop along the
-    height axis. The sign comes from the height-axis displacement (not the loop
-    normal, whose direction mirrors when the plan axes are an odd permutation)."""
-    volume = signed_volume_from_triangles(triangles)
-    displacement = float(loop1.mean(axis=0)[height_axis] - loop0.mean(axis=0)[height_axis])
-    return abs(volume) if displacement >= 0 else -abs(volume)
+def signed_displacement_volume(triangles: np.ndarray, height_axis: int) -> float:
+    """Net signed volume of a closed reference-to-target solid: positive where
+    the target lies above the reference along the height axis, minus where it
+    lies below. The sign comes from the whole mesh, so it stays correct when the
+    two surfaces cross. Loops run counterclockwise in plan coordinates; for
+    height axis Y the plan axes (X, Z) are an odd permutation, which mirrors
+    the mesh and flips its raw sign."""
+    handedness = -1.0 if height_axis == 1 else 1.0
+    return handedness * signed_volume_from_triangles(triangles)
 
 
 # ----------------------------------------------------------------------
@@ -236,7 +236,7 @@ def build_enclosed_solid(
     walls = wall_triangles(loop0, loop1)
 
     all_triangles = np.vstack([cap0, cap1, walls])
-    volume = signed_volume_between_loops(loop0, loop1, all_triangles, height_axis)
+    volume = signed_displacement_volume(all_triangles, height_axis)
 
     return {
         "volume": volume,
@@ -252,6 +252,80 @@ def build_enclosed_solid(
         "n_points0": len(points_ref),
         "n_points1": len(points_target),
     }
+
+
+# ----------------------------------------------------------------------
+# Ribcage: radial (cylindrical) version of the same solid
+# ----------------------------------------------------------------------
+# The ribcage wraps around the body, so it is not a height map over any plane.
+# It is unrolled about the body axis into (arc, axial, radius) coordinates,
+# where radius plays the role of height, fit there with the same quadric, then
+# rolled back into XYZ before the volume is measured.
+def body_axis_center(points: np.ndarray, body_axis: int = 2) -> np.ndarray:
+    """Plan-view midpoint of a whole ribcage (both sides). Percentiles keep a
+    few stray points from shifting it."""
+    plan_xy, _ = split_axes(points, body_axis)
+    low, high = np.percentile(plan_xy, [1, 99], axis=0)
+    return (low + high) / 2.0
+
+
+def unroll(
+    points: np.ndarray, center: np.ndarray, body_axis: int, angle0: float, arc_scale: float
+) -> np.ndarray:
+    """XYZ -> (arc, axial, radius). Angles are measured from angle0, and
+    arc_scale converts them to length units comparable with the axial axis."""
+    plan_xy, axial = split_axes(points, body_axis)
+    d = plan_xy - center
+    angle = np.arctan2(d[:, 1], d[:, 0]) - angle0
+    angle = (angle + np.pi) % (2.0 * np.pi) - np.pi
+    return np.column_stack([angle * arc_scale, axial, np.hypot(d[:, 0], d[:, 1])])
+
+
+def roll_up(
+    flat: np.ndarray, center: np.ndarray, body_axis: int, angle0: float, arc_scale: float
+) -> np.ndarray:
+    """Inverse of unroll; accepts any (..., 3) array."""
+    flat = np.asarray(flat, dtype=float)
+    pts = flat.reshape(-1, 3)
+    angle = pts[:, 0] / arc_scale + angle0
+    plan_xy = center + pts[:, 2:3] * np.column_stack([np.cos(angle), np.sin(angle)])
+    return merge_axes(plan_xy, pts[:, 1], body_axis).reshape(flat.shape)
+
+
+def build_radial_solid(
+    points_ref: np.ndarray,
+    points_target: np.ndarray,
+    center: np.ndarray,
+    body_axis: int = 2,
+    n_boundary: int = 96,
+    n_rings: int = 24,
+) -> dict:
+    """Ribcage counterpart of build_enclosed_solid for one side of the chest.
+    Both scans share the same center, so positive volume means the target (TLC)
+    wall lies outside the reference (FRC) wall."""
+    plan_xy, _ = split_axes(points_ref, body_axis)
+    d = plan_xy - center
+    mean_direction = d.mean(axis=0)
+    angle0 = float(np.arctan2(mean_direction[1], mean_direction[0]))
+    arc_scale = float(np.hypot(d[:, 0], d[:, 1]).mean())
+    frame = (center, body_axis, angle0, arc_scale)
+
+    solid = build_enclosed_solid(
+        unroll(points_ref, *frame), unroll(points_target, *frame), 2, n_boundary, n_rings
+    )
+    if min(solid["cap0"][..., 2].min(), solid["cap1"][..., 2].min()) <= 0:
+        raise ValueError(
+            "The fitted ribcage surface passes through the body axis. Check the body axis setting, "
+            "the left/right assignment, and that interior points were removed."
+        )
+
+    for name in ("cap0", "cap1", "walls", "loop0", "loop1"):
+        solid[name] = roll_up(solid[name], *frame)
+
+    # Radius plays the role of height, so positive means outward displacement.
+    triangles = np.vstack([solid["cap0"], solid["cap1"], solid["walls"]])
+    solid["volume"] = signed_displacement_volume(triangles, body_axis)
+    return solid
 
 
 # ----------------------------------------------------------------------
