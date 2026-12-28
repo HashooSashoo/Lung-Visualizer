@@ -1,0 +1,19 @@
+Here is how to use the files in here.
+
+First step: Segmentation:
+
+You need to segment the lungs. It's hard to explain the entire process for how to segment, but just download 3D slicer and do research for the Lung CT Analyzer (or Lung CT Segmenter)
+
+Second step: Get a csv of the relevant points.
+
+You can edit the scripts if they don't really work, but what you need to do is after the segmentation of the lungs, go to the Python terminal in 3D slicer and run the code in segmentation_script.py (imports and all!)
+It will ask to segment the diaphragm or the ribcage. These are kinda misnomers. If you select diaphragm, it will get the bottoms of the lungs which have a section that corresponds with the diaphragm surface. If you select ribcage it will get the outer surface of the lungs where a section corresponds with the inner chest wall (which aligns with the intercostal muscles i believe)
+You will get a csv out of that.
+
+Third step: Run visualize_diaphragm.py
+
+Sorry it is still named this, I will fix it later. You can visualize the surface of the diaphragm OR the intercostal muscles here.
+Run this and input the csv. You will have instructions to clean up the surface to isolate what is the diaphragm or the intercostal muscles. It should be very intuitive.
+
+
+Let me know if it goes well.
